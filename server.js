@@ -6,131 +6,156 @@ const cors = require('cors');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Middleware
+// ===== Middleware =====
 app.use(cors());
 app.use(express.json());
 
-// In-memory cursor for Telegram updates
+// ===== Runtime state =====
 let lastUpdateId = Number(process.env.LAST_UPDATE_ID || 0);
 
-// Helper
-function formatTime(unixSeconds) {
-  return new Date(unixSeconds * 1000).toLocaleTimeString('ru-RU', {
+// Общий буфер сообщений для веб-чата (в памяти процесса)
+const sharedMessages = [];
+const MAX_MESSAGES = 150;
+
+function nowTime() {
+  return new Date().toLocaleTimeString('ru-RU', {
     hour: '2-digit',
-    minute: '2-digit',
+    minute: '2-digit'
   });
 }
 
+function pushSharedMessage(msg) {
+  sharedMessages.push(msg);
+  if (sharedMessages.length > MAX_MESSAGES) {
+    sharedMessages.splice(0, sharedMessages.length - MAX_MESSAGES);
+  }
+}
+
 function extractTextFromUpdate(update) {
-  // message (groups/chats), channel_post (channels), edited variants
-  const msg =
+  // Поддержка разных типов апдейтов Telegram
+  const m =
     update.message ||
     update.channel_post ||
     update.edited_message ||
     update.edited_channel_post;
 
-  if (!msg) return null;
+  if (!m) return null;
 
-  const chatId = msg.chat?.id != null ? String(msg.chat.id) : '';
-  const fromName =
-    msg.from?.first_name ||
-    msg.from?.username ||
-    msg.chat?.title ||
-    'Listener';
-
-  let text = msg.text || msg.caption || '';
-
-  // If no text but photo exists, still show placeholder
-  if (!text && msg.photo) text = '[photo]';
-
+  const text = (m.text || m.caption || '').trim();
   if (!text) return null;
+
+  const chatId = m.chat?.id != null ? String(m.chat.id) : '';
+  const user =
+    m.from?.first_name ||
+    m.from?.username ||
+    m.chat?.title ||
+    'Listener';
 
   return {
     id: update.update_id,
     chatId,
-    user: fromName,
+    user,
     message: text,
-    time: formatTime(msg.date || Math.floor(Date.now() / 1000)),
+    time: new Date((m.date || Math.floor(Date.now() / 1000)) * 1000).toLocaleTimeString('ru-RU', {
+      hour: '2-digit',
+      minute: '2-digit'
+    })
   };
 }
 
-// Send message to Telegram (from website chat)
+// ===== Health =====
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', service: 'radiogram-backend' });
+});
+
+// ===== Send message from website =====
 app.post('/api/send-to-telegram', async (req, res) => {
   try {
     const userRaw = req.body?.user;
-    const msgRaw = req.body?.message;
+    const messageRaw = req.body?.message;
 
     const user = (userRaw || 'Listener').toString().trim().slice(0, 24);
-    const message = (msgRaw || '').toString().trim();
+    const message = (messageRaw || '').toString().trim().slice(0, 1200);
 
     if (!message) {
       return res.status(400).json({ success: false, error: 'message is required' });
     }
 
-    const text = `RadioGram Chat\n👤 ${user}\n💬 ${message}`;
+    // 1) Сохраняем в общий буфер сразу (чтобы веб-чаты видели моментально)
+    pushSharedMessage({
+      id: `web-${Date.now()}-${Math.floor(Math.random() * 9999)}`,
+      user,
+      message,
+      time: nowTime(),
+      source: 'web'
+    });
 
+    // 2) Дублируем в Telegram
     await axios.post(
       `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`,
       {
         chat_id: process.env.TELEGRAM_CHAT_ID,
-        text,
-      }
+        text: `${user}: ${message}`
+      },
+      { timeout: 10000 }
     );
 
     return res.json({ success: true });
   } catch (error) {
-    console.error('Telegram send error:', error?.response?.data || error.message);
-    return res.status(500).json({ success: false, error: error.message });
+    console.error('send-to-telegram error:', error?.response?.data || error.message);
+    return res.status(500).json({ success: false, error: 'failed to send' });
   }
 });
 
-// Health check
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', message: 'Server is running' });
-});
-
-// Get messages from Telegram
+// ===== Fetch shared chat feed =====
 app.get('/api/get-from-telegram', async (req, res) => {
   try {
-    const response = await axios.get(
+    // Подтягиваем новые апдейты из Telegram и добавляем в общий буфер
+    const tgRes = await axios.get(
       `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/getUpdates`,
       {
         params: {
           offset: lastUpdateId + 1,
           timeout: 1,
-          allowed_updates: ['message', 'channel_post', 'edited_message', 'edited_channel_post'],
+          allowed_updates: ['message', 'channel_post', 'edited_message', 'edited_channel_post']
         },
+        timeout: 10000
       }
     );
 
-    const updates = response.data?.result || [];
-
+    const updates = tgRes.data?.result || [];
     if (updates.length > 0) {
       lastUpdateId = updates[updates.length - 1].update_id;
     }
 
     const targetChatId = String(process.env.TELEGRAM_CHAT_ID || '');
-    const messages = [];
 
-    for (const update of updates) {
-      const parsed = extractTextFromUpdate(update);
+    for (const upd of updates) {
+      const parsed = extractTextFromUpdate(upd);
       if (!parsed) continue;
 
-      // strict chat filter
+      // Если задан TELEGRAM_CHAT_ID, фильтруем только его
       if (targetChatId && parsed.chatId !== targetChatId) continue;
 
-      messages.push({
+      // Защита от дублей
+      const exists = sharedMessages.some((m) => String(m.id) === String(parsed.id));
+      if (exists) continue;
+
+      pushSharedMessage({
         id: parsed.id,
         user: parsed.user,
         message: parsed.message,
         time: parsed.time,
+        source: 'telegram'
       });
     }
 
-    return res.json({ messages });
+    // Возвращаем последние 100 сообщений
+    return res.json({ messages: sharedMessages.slice(-100) });
   } catch (error) {
-    console.error('Get Telegram messages error:', error?.response?.data || error.message);
-    return res.json({ messages: [] });
+    console.error('get-from-telegram error:', error?.response?.data || error.message);
+    // Даже если Telegram недоступен — отдаём веб-буфер
+    return res.json({ messages: sharedMessages.slice(-100) });
   }
 });
 
